@@ -2,6 +2,7 @@
 
 package tv.own.owntv.features.settings
 
+import tv.own.owntv.core.brand.AppIcon
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,13 +15,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,6 +28,7 @@ import tv.own.owntv.player.AudioOutputPolicy
 import tv.own.owntv.core.player.SurroundMode
 import tv.own.owntv.core.database.dao.SourceDao
 import tv.own.owntv.core.database.entity.SourceEntity
+import tv.own.owntv.core.repository.SourceEditor
 import tv.own.owntv.core.repository.SourceRepository
 import tv.own.owntv.core.repository.SourceTestResult
 import tv.own.owntv.core.setup.SourceImporter
@@ -42,11 +42,10 @@ import tv.own.owntv.core.util.FriendlySyncFailure
 import tv.own.owntv.core.util.classifySyncFailure
 import tv.own.owntv.core.sync.work.CatalogSyncState
 import tv.own.owntv.core.sync.work.CatalogSyncScheduler
-import tv.own.owntv.core.util.throttleLatest
 import tv.own.owntv.core.database.dao.resolveExistingProfileId
+import tv.own.owntv.core.database.entity.nameKeyOf
 import tv.own.owntv.core.launcher.LauncherIntegrationRepository
 import tv.own.owntv.core.settings.ChNavLimits
-import tv.own.owntv.core.settings.EpgAutoRefresh
 import tv.own.owntv.core.settings.EpgRefresh
 import tv.own.owntv.core.settings.PanelSection
 import tv.own.owntv.core.settings.PanelShares
@@ -58,13 +57,12 @@ import tv.own.owntv.core.theme.AccentColor
 import tv.own.owntv.core.theme.ThemeMode
 import tv.own.owntv.core.theme.UiZoom
 
-/** Phase 13 — manage IPTV sources (list / add / re-sync / delete) for the active profile. */
+/** Manage IPTV sources (list / add / re-sync / delete) for the active profile. */
 class SettingsViewModel(
     private val profileDao: ProfileDao,
     private val sourceDao: SourceDao,
     private val sourceRepository: SourceRepository,
     private val settings: SettingsRepository,
-    private val epgDao: tv.own.owntv.core.database.dao.EpgDao,
     private val importFinalizer: tv.own.owntv.core.sync.ImportFinalizer,
     private val channelDao: tv.own.owntv.core.database.dao.ChannelDao,
     private val categoryDao: tv.own.owntv.core.database.dao.CategoryDao,
@@ -85,6 +83,7 @@ class SettingsViewModel(
     private val sourceTester: tv.own.owntv.core.repository.SourceTester,
     private val companion: tv.own.owntv.core.companion.CompanionController,
     private val vodEngineStore: tv.own.owntv.core.player.VodEngineStore,
+    private val forceMpvStore: tv.own.owntv.core.player.ForceMpvStore,
     private val playbackPrefs: tv.own.owntv.core.player.PlaybackPrefsStore,
     private val connectionLimits: tv.own.owntv.core.live.ConnectionLimits,
     // The measurement opens streams, so whatever is playing has to stop first — on a
@@ -94,6 +93,8 @@ class SettingsViewModel(
     private val enginePool: tv.own.owntv.player.LiveEnginePool,
     // Adding a playlist is core's sequence, not a copy of it — see [importState].
     private val importer: SourceImporter,
+    private val sourceEditor: SourceEditor,
+    private val theIntroDb: tv.own.owntv.core.skip.TheIntroDbAccount,
 ) : ViewModel() {
     companion object {
         private const val TAG = "OwnTVHome"
@@ -110,6 +111,8 @@ class SettingsViewModel(
     val remotePayload get() = companion.lastPayload
 
     fun startRemoteListener(port: Int) = companion.start(port)
+    /** The same server, serving [source]'s edit page; a submission lands on [remotePayload] already merged. */
+    fun startRemoteEditListener(port: Int, source: SourceEntity) = companion.startForSourceEdit(port, source)
     fun stopRemoteListener() = companion.stop()
     fun consumeRemotePayload() = companion.consumePayload()
 
@@ -120,17 +123,17 @@ class SettingsViewModel(
 
     fun startRemoteImageListener(port: Int) = companion.startForImageUpload(port)
 
-    /** TMDB API keys handed over from another device, so a 32-character key never has to be typed with the remote. */
-    val remoteTmdbKeys get() = companion.tmdbKeys
+    /** TMDB settings handed over from another device, so a 32-character key never has to be typed with the remote. */
     val remoteTmdbConfigs get() = companion.tmdbConfigs
     val remoteOpenSubtitlesConfigs get() = companion.openSubtitlesConfigs
 
-    fun startRemoteTmdbKeyListener(port: Int) = companion.startForTmdbKey(port)
     fun startRemoteTmdbConfigListener(port: Int) = companion.startForTmdbConfig(port)
+    val remoteTheIntroDbConfigs get() = companion.theIntroDbConfigs
+    fun startRemoteTheIntroDbConfigListener(port: Int) = companion.startForTheIntroDbConfig(port)
     fun startRemoteOpenSubtitlesConfigListener(port: Int) = companion.startForOpenSubtitlesConfig(port)
 
     // Semi-auto EPG: after a playlist import, if the playlist has a guide URL we offer to sync the EPG now
-    // (instead of the old slow auto-sync). "Sync now" shows a live programme count, just like the import.
+    // (rather than a slow automatic sync). "Sync now" shows a live programme count, just like the import.
     private var pendingEpgSource: SourceEntity? = null
     private val _epgSync = MutableStateFlow<EpgSyncUi>(EpgSyncUi.Hidden)
     val epgSync: StateFlow<EpgSyncUi> = _epgSync.asStateFlow()
@@ -143,7 +146,7 @@ class SettingsViewModel(
     /** Skip (from the prompt) or acknowledge (after Done) — either way, close the EPG flow. */
     fun dismissPendingEpg() { pendingEpgSource = null; _epgSync.value = EpgSyncUi.Hidden }
 
-    /** Clear the active profile's watch history (the "recently watched" / continue rows). #26
+    /** Clear the active profile's watch history (the "recently watched" / continue rows).
      *  [type] null = everything; otherwise just LIVE / MOVIE / SERIES. */
     fun clearWatchHistory(type: tv.own.owntv.core.model.MediaType? = null) {
         viewModelScope.launch {
@@ -159,17 +162,9 @@ class SettingsViewModel(
         }
     }
 
-    /** Stored EPG programme count for a source — the row shows it as the EPG status.
-     *  Throttled (C2): an EPG sync commits in batches; each batch would otherwise re-run a
-     *  COUNT(*) over the largest table mid-write. */
-    fun epgCount(sourceId: Long): kotlinx.coroutines.flow.Flow<Int> =
-        epgDao.countForSource(sourceId).throttleLatest()
-
     /** Content counts (channels/movies/series) for a source — shown on each Playlists row. */
     fun contentCounts(sourceId: Long): kotlinx.coroutines.flow.Flow<SyncCounts> =
-        catalogSyncScheduler.observeSync(sourceId)
-            .onStart { emit(CatalogSyncState.Idle) }
-            .filter { !it.isActive }
+        catalogSyncScheduler.catalogueSettled(sourceId)
             .map { importFinalizer.contentCounts(sourceId) }
 
     fun syncState(sourceId: Long): kotlinx.coroutines.flow.Flow<CatalogSyncState> =
@@ -186,12 +181,17 @@ class SettingsViewModel(
         data class Failed(val failure: FriendlySyncFailure) : ImportState
     }
 
-    val sources: StateFlow<List<SourceEntity>> = settings.activeProfileId
+    /** The profile's playlists; null until the first read, so a count never shows 0 while loading. */
+    val loadedSources: StateFlow<List<SourceEntity>?> = settings.activeProfileId
         .flatMapLatest { pid -> if (pid < 0) flowOf(emptyList()) else sourceRepository.observeSources(pid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val sources: StateFlow<List<SourceEntity>> = loadedSources
+        .map { it.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /**
-     * Subscription expiry per source id — the "Expires …" note in the Manage-sources row (Phase F).
+     * Subscription expiry per source id — the "Expires …" note in the Manage-sources row.
      * Xtream reads `user_info.exp_date` from the panel; Stalker reads `account_info`/`get_profile`
      * (see core's `stalkerExpiryOf`). M3U is a plain playlist file with no account concept — never listed.
      * Fetched once per source per ViewModel lifetime (in-memory cache; only while the screen is
@@ -273,18 +273,34 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setLivePreviewAudio(enabled) }
     }
 
-    val hdrEnabled: StateFlow<Boolean> = settings.hdrEnabled
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    val guidePreviewOnOk: StateFlow<Boolean> = settings.guidePreviewOnOk
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val livePreviewOnOk: StateFlow<Boolean> = settings.livePreviewOnOk
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    fun setHdrEnabled(enabled: Boolean) {
-        viewModelScope.launch { settings.setHdrEnabled(enabled) }
+    fun setGuidePreviewOnOk(enabled: Boolean) {
+        viewModelScope.launch { settings.setGuidePreviewOnOk(enabled) }
     }
 
-    val autoFrameRate: StateFlow<Boolean> = settings.autoFrameRate
+    fun setLivePreviewOnOk(enabled: Boolean) {
+        viewModelScope.launch { settings.setLivePreviewOnOk(enabled) }
+    }
+
+    val preferSdr: StateFlow<Boolean> = settings.preferSdr
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
+    fun setPreferSdr(enabled: Boolean) {
+        viewModelScope.launch { settings.setPreferSdr(enabled) }
+    }
+
+    val autoFrameRateFilms: StateFlow<Boolean> = settings.autoFrameRateFilms
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
-    // Multiview (Plan D, feature B). The tile count is never reduced behind the user's back: the
-    // warning above two tiles is asked once and obeyed either way (D5, D12).
+    val autoFrameRateLive: StateFlow<Boolean> = settings.autoFrameRateLive
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    // Multiview. The tile count is never reduced behind the user's back: the
+    // warning above two tiles is asked once and obeyed either way.
     val multiviewEnabled: StateFlow<Boolean> = settings.multiviewEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
@@ -305,8 +321,9 @@ class SettingsViewModel(
         }
     }
 
-    fun setAutoFrameRate(enabled: Boolean) {
-        viewModelScope.launch { settings.setAutoFrameRate(enabled) }
+    /** [live]: the Live TV switch; otherwise films and series. */
+    fun setAutoFrameRate(live: Boolean, enabled: Boolean) {
+        viewModelScope.launch { if (live) settings.setAutoFrameRateLive(enabled) else settings.setAutoFrameRateFilms(enabled) }
     }
 
     // The old surround BOOLEAN is gone from here: [surroundMode] replaced it, and the leftover flow
@@ -315,6 +332,12 @@ class SettingsViewModel(
     // user's old choice carries into the three-state setting.
     val surroundMode: StateFlow<SurroundMode> = settings.surroundMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SurroundMode.AUTO)
+
+    /** Picked from its list. Like [cycleSurroundMode], it gives the audio output another chance. */
+    fun setSurroundMode(mode: SurroundMode) {
+        AudioOutputPolicy.clearLatch()
+        viewModelScope.launch { settings.setSurroundMode(mode) }
+    }
 
     /** Cycle Auto → Stereo only → Surround → Auto. Any change clears the session's stereo latch: the
      *  user touching this control is explicitly asking the audio output for another chance. */
@@ -328,6 +351,26 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setSurroundMode(next) }
     }
 
+    // Passthrough, night mode, volume levelling.
+    val audioPassthrough: StateFlow<Boolean> = settings.audioPassthrough.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    fun setAudioPassthrough(enabled: Boolean) { viewModelScope.launch { settings.setAudioPassthrough(enabled) } }
+    val nightMode: StateFlow<Boolean> = settings.nightMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setNightMode(enabled: Boolean) { viewModelScope.launch { settings.setNightMode(enabled) } }
+    val volumeLevelling: StateFlow<Boolean> = settings.volumeLevelling.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setVolumeLevelling(enabled: Boolean) { viewModelScope.launch { settings.setVolumeLevelling(enabled) } }
+
+    // Maximum video quality, tunneled playback (the row exists only where it can work).
+    val maxVideoHeightChoices: List<Int> get() = settings.maxVideoHeightChoices
+    val maxVideoHeight: StateFlow<Int> = settings.maxVideoHeight.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+    fun setMaxVideoHeight(height: Int) { viewModelScope.launch { settings.setMaxVideoHeight(height) } }
+    val tunnelingSupported: Boolean get() = tv.own.owntv.player.Tunneling.supported
+    val tunneledPlayback: StateFlow<Boolean> = settings.tunneledPlayback.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    val tunnelingFailed: StateFlow<Boolean> = settings.tunnelingFailed.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setTunneledPlayback(enabled: Boolean) {
+        if (enabled) tv.own.owntv.player.Tunneling.failedThisSession = false // the user asks for another try
+        viewModelScope.launch { settings.setTunneledPlayback(enabled) }
+    }
+
     val autoPlayNext: StateFlow<Boolean> = settings.autoPlayNext
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
 
@@ -338,12 +381,14 @@ class SettingsViewModel(
     // Seeded with the repository's own default (DEVICE). MANUAL here made the chip open reading "Manual"
     // for a frame before the stored value arrived — on a setting the user had never touched.
     val catchupTimezone: StateFlow<SettingsRepository.CatchupTimezone> = settings.catchupTimezone
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsRepository.CatchupTimezone.DEVICE)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsRepository.CatchupTimezone.AUTOMATIC)
 
     val catchupOffsetMinutes: StateFlow<Int> = settings.catchupOffsetMinutes
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val catchupOffsetRangeMinutes: IntRange = settings.catchupOffsetRangeMinutes
+    val catchupOffsetStepMinutes: Int = settings.catchupOffsetStepMinutes
+    val catchupOffsetChoicesMinutes: List<Int> = settings.catchupOffsetChoicesMinutes
 
     val catchupPlayer: StateFlow<SettingsRepository.CatchupPlayer> = settings.catchupPlayer
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsRepository.CatchupPlayer.INTERNAL)
@@ -374,6 +419,14 @@ class SettingsViewModel(
 
     fun setEpgOffsetMinutes(minutes: Int) {
         viewModelScope.launch { settings.setEpgOffsetMinutes(minutes) }
+    }
+
+    /** How many days of upcoming guide to store — one value for every EPG source. */
+    val guideDaysToKeep: StateFlow<Int> = settings.guideDaysToKeep
+        .stateIn(viewModelScope, SharingStarted.Eagerly, tv.own.owntv.core.settings.GuideRetention.DEFAULT_DAYS)
+
+    fun setGuideDaysToKeep(days: Int) {
+        viewModelScope.launch { settings.setGuideDaysToKeep(days) }
     }
 
     val androidTvHomeEnabled: StateFlow<Boolean> = settings.androidTvHomeEnabled
@@ -410,6 +463,8 @@ class SettingsViewModel(
     // --- Video Player Settings ---
     val hwDecoding: StateFlow<Boolean> = settings.hwDecoding.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
     fun setHwDecoding(enabled: Boolean) { viewModelScope.launch { settings.setHwDecoding(enabled) } }
+    val softwareDecodeAbove1080p: StateFlow<Boolean> = settings.softwareDecodeAbove1080p.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setSoftwareDecodeAbove1080p(enabled: Boolean) { viewModelScope.launch { settings.setSoftwareDecodeAbove1080p(enabled) } }
 
     val vodEnginePreference: StateFlow<tv.own.owntv.core.player.EnginePreference> = settings.vodEnginePreference
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.player.EnginePreference.MPV_FIRST)
@@ -434,6 +489,14 @@ class SettingsViewModel(
      *  again. Also the escape hatch for pins older builds wrote automatically after a decode failure —
      *  those are stored identically to the user's own, so they can only be cleared wholesale. */
     fun clearVodEnginePins() { viewModelScope.launch { vodEngineStore.clearAll() } }
+
+    /** How many channels are pinned to one engine (either direction), for the live reset row. */
+    val livePinCount: StateFlow<Int> =
+        combine(forceMpvStore.urls, forceMpvStore.exoUrls) { mpv, exo -> mpv.size + exo.size }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    /** Every channel follows the Live TV player setting again; films' pins are kept. */
+    fun clearLivePins() { viewModelScope.launch { forceMpvStore.clearAll() } }
 
     /** Volume every item starts at, before any per-item value the player remembered. */
     val defaultVolume: StateFlow<Int> = settings.defaultVolume.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 100)
@@ -467,10 +530,8 @@ class SettingsViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SeekSteps.DEFAULT_LIVE_REWIND_STEP_SEC)
     fun setLiveRewindStepSec(seconds: Int) { viewModelScope.launch { settings.setLiveRewindStepSec(seconds) } }
 
-    val deinterlace: StateFlow<Boolean> = settings.deinterlace.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
-    fun setDeinterlace(enabled: Boolean) { viewModelScope.launch { settings.setDeinterlace(enabled) } }
 
-    val measuredStreamStats: StateFlow<Boolean> = settings.measuredStreamStats.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    val measuredStreamStats: StateFlow<Boolean> = settings.measuredStreamStats.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), settings.measuredStreamStatsDefault)
     fun setMeasuredStreamStats(enabled: Boolean) { viewModelScope.launch { settings.setMeasuredStreamStats(enabled) } }
 
     val detailedDiagnostics: StateFlow<Boolean> = settings.detailedDiagnostics.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
@@ -478,6 +539,42 @@ class SettingsViewModel(
 
     val directTune: StateFlow<Boolean> = settings.directTune.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
     fun setDirectTune(enabled: Boolean) { viewModelScope.launch { settings.setDirectTune(enabled) } }
+
+    val liveLeftRightRewinds: StateFlow<Boolean> = settings.liveLeftRightRewinds.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setLiveLeftRightRewinds(enabled: Boolean) { viewModelScope.launch { settings.setLiveLeftRightRewinds(enabled) } }
+
+    // Pause and rewind channels without catch-up, from a copy saved while watching.
+    val timeshiftEnabled: StateFlow<Boolean> = settings.timeshiftEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setTimeshiftEnabled(enabled: Boolean) { viewModelScope.launch { settings.setTimeshiftEnabled(enabled) } }
+    val timeshiftWindowMinutes: StateFlow<Int> = settings.timeshiftWindowMinutes.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.timeshift.TimeshiftRules.DEFAULT_WINDOW_MINUTES,
+    )
+    fun setTimeshiftWindowMinutes(minutes: Int) { viewModelScope.launch { settings.setTimeshiftWindowMinutes(minutes) } }
+    val timeshiftResumeMode: StateFlow<SettingsRepository.ResumeMode> =
+        settings.timeshiftResumeMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsRepository.ResumeMode.ASK)
+    fun setTimeshiftResumeMode(name: String) {
+        viewModelScope.launch {
+            settings.setTimeshiftResumeMode(runCatching { SettingsRepository.ResumeMode.valueOf(name) }.getOrDefault(SettingsRepository.ResumeMode.ASK))
+        }
+    }
+
+    // Films' buffer, network timeout and reconnect attempts.
+    val vodBufferChoicesSecs: List<Int> get() = settings.vodBufferChoicesSecs
+    val vodNetworkTimeoutChoicesSecs: List<Int> get() = settings.vodNetworkTimeoutChoicesSecs
+    val vodReconnectChoices: List<Int> get() = settings.vodReconnectChoices
+    val vodBufferSecs: StateFlow<Int> = settings.vodBufferSecs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+    fun setVodBufferSecs(secs: Int) { viewModelScope.launch { settings.setVodBufferSecs(secs) } }
+    val vodNetworkTimeoutSecs: StateFlow<Int> = settings.vodNetworkTimeoutSecs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+    fun setVodNetworkTimeoutSecs(secs: Int) { viewModelScope.launch { settings.setVodNetworkTimeoutSecs(secs) } }
+    val vodReconnects: StateFlow<Int> = settings.vodReconnects.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 1)
+    fun setVodReconnects(count: Int) { viewModelScope.launch { settings.setVodReconnects(count) } }
+
+    // Auto frame rate's film extras.
+    val afrPauseMaxSecs: Int get() = settings.afrPauseMaxSecs
+    val afrPauseSecs: StateFlow<Int> = settings.afrPauseSecs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+    fun setAfrPauseSecs(secs: Int) { viewModelScope.launch { settings.setAfrPauseSecs(secs) } }
+    val afrMatchResolution: StateFlow<Boolean> = settings.afrMatchResolution.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    fun setAfrMatchResolution(enabled: Boolean) { viewModelScope.launch { settings.setAfrMatchResolution(enabled) } }
 
     // External player is per-section (Live TV / Movies / Series) — the settings row opens a popup with
     // one toggle each rather than a single global On/Off.
@@ -498,10 +595,10 @@ class SettingsViewModel(
         settings.quickPinnedKeys.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     fun setQuickPinnedKeys(keys: List<String>) { viewModelScope.launch { settings.setQuickPinnedKeys(keys) } }
 
-    /** The saved order of one long-press content menu; empty = the order the app ships with. */
-    fun menuOrder(menu: tv.own.owntv.core.model.ContentMenu) = settings.menuOrder(menu.name.lowercase())
-    fun setMenuOrder(menu: tv.own.owntv.core.model.ContentMenu, keys: List<String>) {
-        viewModelScope.launch { settings.setMenuOrder(menu.name.lowercase(), keys) }
+    /** How one long-press content menu is arranged: its order and the actions hidden from it. */
+    fun menuLayout(menu: tv.own.owntv.core.model.ContentMenu) = settings.menuLayout(menu)
+    fun setMenuLayout(menu: tv.own.owntv.core.model.ContentMenu, layout: tv.own.owntv.core.menu.MenuLayout) {
+        viewModelScope.launch { settings.setMenuLayout(menu, layout) }
     }
 
     val resumeLastChannel: StateFlow<Boolean> =
@@ -572,14 +669,14 @@ class SettingsViewModel(
             sources.map { it.id }
         }
         if (sourceIds.isEmpty()) return emptyList()
-        val customizations = customizationStore.observe(profileId, tv.own.owntv.core.model.MediaType.LIVE).first()
+        val customizations = customizationStore.observeVisible(profileId, tv.own.owntv.core.model.MediaType.LIVE).first()
         val isKids = profileDao.getById(profileId)?.isKids == true
         val hiddenCategoryIds = tv.own.owntv.core.content.AdultCategoryClassifier.hiddenCategoryIds(
             categoryDao.observe(sourceIds, tv.own.owntv.core.model.MediaType.LIVE).first(),
             customizations.hiddenCategories,
             isKids,
         )
-        return channelDao.searchList(query.trim(), sourceIds, 500)
+        return channelDao.searchList(nameKeyOf(query.trim()), sourceIds, 500)
             .asSequence()
             .filter { tv.own.owntv.core.customize.CustomizeKeys.channel(it) !in customizations.hiddenItems }
             .filter { it.categoryId == null || it.categoryId !in hiddenCategoryIds }
@@ -598,7 +695,7 @@ class SettingsViewModel(
     val defaultZoom: StateFlow<String> = settings.defaultZoom.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "FIT")
     fun setDefaultZoom(name: String) { viewModelScope.launch { settings.setDefaultZoom(name) } }
 
-    // Subtitle appearance (#96) — while subtitleStyleEnabled is false the other four are inert, and
+    // Subtitle appearance — while subtitleStyleEnabled is false the other four are inert, and
     // each of them separately does nothing until moved off its own "Default" value.
     val subtitleStyleEnabled: StateFlow<Boolean> = settings.subtitleStyleEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     fun setSubtitleStyleEnabled(enabled: Boolean) { viewModelScope.launch { settings.setSubtitleStyleEnabled(enabled) } }
@@ -625,9 +722,12 @@ class SettingsViewModel(
 
     val audioDelayMs: StateFlow<Int> = settings.audioDelayMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
     fun setAudioDelayMs(ms: Int) { viewModelScope.launch { settings.setAudioDelayMs(ms) } }
+    val outputAudioDelays: StateFlow<tv.own.owntv.core.player.OutputAudioDelays> =
+        settings.outputAudioDelays.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.player.OutputAudioDelays.NONE)
+    fun setOutputAudioDelay(kind: tv.own.owntv.core.player.AudioOutputKind, ms: Int) { viewModelScope.launch { settings.setOutputAudioDelay(kind, ms) } }
 
     // --- CH+- key paging (browse panels): master toggle + per-direction skip counts ---
-    // --- Recording (Plan D, Feature A) ---
+    // --- Recording ---
     val recordWhatImWatching: StateFlow<Boolean> =
         settings.recordWhatImWatching.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     fun setRecordWhatImWatching(enabled: Boolean) { viewModelScope.launch { settings.setRecordWhatImWatching(enabled) } }
@@ -684,6 +784,16 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setCinematicDetailsHeight(s, percent) }
     }
 
+    /** Cinematic's categories sheet width — its own value, so the Separate widths are never touched. */
+    private val cinematicSheetWidths: Map<PanelSection, StateFlow<Int>> =
+        panelFlows(settings::cinematicSheetWidth, tv.own.owntv.core.settings.LiveStageWidths.DEFAULT.sheet)
+
+    fun cinematicSheetWidth(s: PanelSection): StateFlow<Int> = cinematicSheetWidths.getValue(s)
+
+    fun setCinematicSheetWidth(s: PanelSection, percent: Int) {
+        viewModelScope.launch { settings.setCinematicSheetWidth(s, percent) }
+    }
+
     val guideWidthEnabled: StateFlow<Boolean> = settings.guideWidthEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     val guideWidthShares: StateFlow<GuideWidthShares?> = settings.guideWidthShares
@@ -718,31 +828,30 @@ class SettingsViewModel(
     val customAccent: StateFlow<String> = settings.customAccent.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
     fun setCustomAccent(hex: String) { viewModelScope.launch { settings.setCustomAccent(hex) } }
 
-    /** Focus highlight (#121): ring color hex (blank = accent) and ring width in dp. */
+    /** Focus highlight: ring color hex (blank = accent) and ring width in dp. */
     val focusHighlight: StateFlow<String> = settings.focusHighlight.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
     val focusHighlightWidth: StateFlow<Int> = settings.focusHighlightWidth.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 2)
     fun setFocusHighlight(hex: String) { viewModelScope.launch { settings.setFocusHighlight(hex) } }
     fun setFocusHighlightWidth(dp: Int) { viewModelScope.launch { settings.setFocusHighlightWidth(dp) } }
 
-    // --- Glass effect: background image + per-surface translucency ---
+    // --- Glass: the background image and the Glass on/off and opacity ---
     val bgImagePath: StateFlow<String> = settings.bgImagePath.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
     val glassConfig: StateFlow<tv.own.owntv.core.theme.GlassConfig> = settings.glassConfig.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.theme.GlassConfig())
     fun setBgImagePath(path: String) { viewModelScope.launch { settings.setBgImagePath(path) } }
+
+    // --- Glass & background ---
+    val backgroundConfig: StateFlow<tv.own.owntv.core.theme.BackgroundConfig> =
+        settings.backgroundConfig.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.theme.BackgroundConfig())
+    /** A newly picked picture: Background becomes Picture, on Soft. */
+    fun setNewBackgroundPicture(path: String) { viewModelScope.launch { settings.setNewBackgroundPicture(path) } }
+    fun setBackgroundStyle(style: tv.own.owntv.core.theme.BackgroundStyle) { viewModelScope.launch { settings.setBackgroundStyle(style) } }
+    fun setPictureLook(look: tv.own.owntv.core.theme.PictureLook) { viewModelScope.launch { settings.setPictureLook(look) } }
+    fun setBackgroundDim(pct: Int) { viewModelScope.launch { settings.setBackgroundDim(pct) } }
+    fun setBackgroundBlur(pct: Int) { viewModelScope.launch { settings.setBackgroundBlur(pct) } }
+    fun setBackgroundAccentLight(on: Boolean) { viewModelScope.launch { settings.setBackgroundAccentLight(on) } }
+    fun resetGlassAndBackground() { viewModelScope.launch { settings.resetGlassAndBackground() } }
     fun setGlassScopeBitmask(bits: Int) { viewModelScope.launch { settings.setGlassScopeBitmask(bits) } }
-    fun setGlassPreset(preset: tv.own.owntv.core.theme.GlassPreset) { viewModelScope.launch { settings.setGlassPreset(preset) } }
-    fun setGlassAlphaPercent(pct: Int, currentBlurPct: Int) {
-        viewModelScope.launch { settings.setGlassAlphaPercent(pct, currentBlurPct) }
-    }
-    fun setGlassBlurPercent(pct: Int, currentAlphaPct: Int) {
-        viewModelScope.launch { settings.setGlassBlurPercent(pct, currentAlphaPct) }
-    }
-    fun setGlassHighlightPercent(pct: Int) { viewModelScope.launch { settings.setGlassHighlightPercent(pct) } }
-    fun setGlassAllowFullTransparency(enabled: Boolean) {
-        viewModelScope.launch { settings.setGlassAllowFullTransparency(enabled) }
-    }
-    fun setGlassDepthEffects(enabled: Boolean) {
-        viewModelScope.launch { settings.setGlassDepthEffects(enabled) }
-    }
+    fun setGlassAlphaPercent(pct: Int) { viewModelScope.launch { settings.setGlassAlphaPercent(pct) } }
 
     // --- Nav menu customization (v4.3.0) ---
     /** STATIC (default): user picks which icons to hide. DYNAMIC: icons adapt to the active playlist. */
@@ -750,6 +859,32 @@ class SettingsViewModel(
         settings.navMenuMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.NavMenuMode.STATIC)
     fun setNavMenuMode(mode: tv.own.owntv.core.settings.SettingsRepository.NavMenuMode) {
         viewModelScope.launch { settings.setNavMenuMode(mode) }
+    }
+
+    // --- Stage navigation (the rail's style, size, length, hide delay) ---
+    val navStyle: StateFlow<tv.own.owntv.core.settings.SettingsRepository.NavStyle> =
+        settings.navStyle.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.NavStyle.DOCKED)
+    fun setNavStyle(style: tv.own.owntv.core.settings.SettingsRepository.NavStyle) {
+        viewModelScope.launch { settings.setNavStyle(style) }
+    }
+    val navSize: StateFlow<tv.own.owntv.core.settings.SettingsRepository.NavSize> =
+        settings.navSize.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.NavSize.COMPACT)
+    fun setNavSize(size: tv.own.owntv.core.settings.SettingsRepository.NavSize) {
+        viewModelScope.launch { settings.setNavSize(size) }
+    }
+    val navLength: StateFlow<tv.own.owntv.core.settings.SettingsRepository.NavLength> =
+        settings.navLength.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.NavLength.FIT)
+    fun setNavLength(length: tv.own.owntv.core.settings.SettingsRepository.NavLength) {
+        viewModelScope.launch { settings.setNavLength(length) }
+    }
+    val navWiden: StateFlow<tv.own.owntv.core.settings.SettingsRepository.NavSize?> =
+        settings.navWiden.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    fun setNavWiden(size: tv.own.owntv.core.settings.SettingsRepository.NavSize?) { viewModelScope.launch { settings.setNavWiden(size) } }
+
+    val navHideAfterMs: StateFlow<Int> =
+        settings.navHideAfterMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.NavHideAfter.DEFAULT_MS)
+    fun setNavHideAfterMs(ms: Int) {
+        viewModelScope.launch { settings.setNavHideAfterMs(ms) }
     }
 
     /** Browse sections the user has hidden (STATIC mode only). */
@@ -775,6 +910,11 @@ class SettingsViewModel(
     val uiZoomPercent: StateFlow<Int> = settings.uiZoomPercent.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiZoom.DEFAULT)
     fun setUiZoom(percent: Int) { viewModelScope.launch { settings.setUiZoomPercent(UiZoom.clamp(percent)) } }
 
+    val appIcon: StateFlow<AppIcon> = settings.appIcon.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppIcon.DEFAULT)
+    fun setAppIcon(icon: AppIcon) { viewModelScope.launch { settings.setAppIcon(icon) } }
+    val brandAccentTriangle: StateFlow<Boolean> = settings.brandAccentTriangle.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+    fun setBrandAccentTriangle(on: Boolean) { viewModelScope.launch { settings.setBrandAccentTriangle(on) } }
+
     // Docked mini-player: size (% of screen width) and screen position.
     val miniPlayerSizePct: StateFlow<Int> =
         settings.miniPlayerSizePct.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.player.MiniPlayerSize.DEFAULT)
@@ -788,7 +928,7 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setMiniPlayerPosition(position.name) }
     }
 
-    // Live TV latency (#72): preset + custom seconds.
+    // Live TV latency: preset + custom seconds.
     val liveLatencyMode: StateFlow<tv.own.owntv.core.settings.LiveLatency> =
         settings.liveLatencyMode
             .map { tv.own.owntv.core.settings.LiveLatency.fromName(it) }
@@ -803,7 +943,7 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setLiveLatencyCustomSecs(secs) }
     }
 
-    /** "Pre-buffer" (F07): the global choice, in seconds (0 = Off). */
+    /** "Pre-buffer": the global choice, in seconds (0 = Off). */
     val livePrerollSecs: StateFlow<Int> =
         settings.livePrerollSecs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.LiveBuffer.PREROLL_OFF)
     fun setLivePrerollSecs(secs: Int) {
@@ -828,6 +968,21 @@ class SettingsViewModel(
         viewModelScope.launch { sourceDao.updateLiveEnginePreference(sourceId, preference) }
     }
 
+    /** Per-playlist Movies & Series engine override; `null` = follow the global setting. */
+    fun setSourceVodEngine(sourceId: Long, preference: String?) {
+        viewModelScope.launch { sourceDao.updateVodEnginePreference(sourceId, preference) }
+    }
+
+    /** Per-playlist "Give up after" override in seconds (0 = never); `null` = follow the global setting. */
+    fun setSourceTuneTimeout(sourceId: Long, secs: Int?) {
+        viewModelScope.launch { sourceDao.updateLiveTuneTimeout(sourceId, secs) }
+    }
+
+    /** Per-playlist catch-up time zone override; `null` mode = follow the global setting. */
+    fun setSourceCatchupTimezone(sourceId: Long, mode: String?, offsetMin: Int?) {
+        viewModelScope.launch { sourceDao.updateCatchupTimezone(sourceId, mode, offsetMin) }
+    }
+
     /** Per-playlist Live latency override; `null` mode = follow the global setting. */
     fun setSourceLiveLatency(sourceId: Long, mode: String?, customSecs: Int) {
         viewModelScope.launch { sourceDao.updateLiveLatency(sourceId, mode, customSecs) }
@@ -841,6 +996,24 @@ class SettingsViewModel(
     val vodLayout: StateFlow<tv.own.owntv.core.settings.SettingsRepository.VodLayout> =
         settings.vodLayout.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.VodLayout.SEPARATE)
     fun setVodLayout(layout: tv.own.owntv.core.settings.SettingsRepository.VodLayout) { viewModelScope.launch { settings.setVodLayout(layout) } }
+    val liveLayout: StateFlow<tv.own.owntv.core.settings.SettingsRepository.LiveLayout> =
+        settings.liveLayout.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.LiveLayout.STAGE)
+    fun setLiveLayout(layout: tv.own.owntv.core.settings.SettingsRepository.LiveLayout) { viewModelScope.launch { settings.setLiveLayout(layout) } }
+    val liveView: StateFlow<tv.own.owntv.core.settings.SettingsRepository.LiveView> =
+        settings.liveView.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.LiveView.LIST)
+    fun setLiveView(view: tv.own.owntv.core.settings.SettingsRepository.LiveView) { viewModelScope.launch { settings.setLiveView(view) } }
+    val reminderMode: StateFlow<tv.own.owntv.core.settings.SettingsRepository.ReminderMode> =
+        settings.reminderMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.SettingsRepository.ReminderMode.ASK)
+    fun setReminderMode(mode: tv.own.owntv.core.settings.SettingsRepository.ReminderMode) { viewModelScope.launch { settings.setReminderMode(mode) } }
+    val reminderLeadMinutes: StateFlow<Int> =
+        settings.reminderLeadMinutes.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.reminder.ReminderSchedule.DEFAULT_LEAD_MINUTES)
+    fun setReminderLeadMinutes(minutes: Int) { viewModelScope.launch { settings.setReminderLeadMinutes(minutes) } }
+    /** Live TV's Stage-layout widths: the categories sheet on its own, list + preview = 100. */
+    val liveStageWidths: StateFlow<tv.own.owntv.core.settings.LiveStageWidths?> =
+        settings.liveStageWidths.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    fun setLiveStageWidths(enabled: Boolean, widths: tv.own.owntv.core.settings.LiveStageWidths) {
+        viewModelScope.launch { settings.setLiveStageWidths(enabled, widths) }
+    }
 
     val ambientGlowEnabled: StateFlow<Boolean> =
         settings.ambientGlowEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
@@ -861,6 +1034,10 @@ class SettingsViewModel(
         settings.weatherFahrenheit.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     fun setWeatherFahrenheit(fahrenheit: Boolean) { viewModelScope.launch { settings.setWeatherFahrenheit(fahrenheit) } }
 
+    val clockColors: StateFlow<tv.own.owntv.core.settings.ClockColors> =
+        settings.clockColors.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.settings.ClockColors())
+    fun setClockColor(part: tv.own.owntv.core.settings.ClockPart, value: String) { viewModelScope.launch { settings.setClockColor(part, value) } }
+
     // Per-section "remember last item per category" (default OFF). OFF resets the browse list to the top
     // when switching category; ON keeps a separate scroll position per category. The Live toggle also
     // gates the last-focused-channel restore on re-entry.
@@ -875,6 +1052,23 @@ class SettingsViewModel(
 
     fun setRememberCategoryLive(enabled: Boolean) {
         viewModelScope.launch { settings.setRememberCategoryLive(enabled) }
+    }
+
+    val guideFollowsLiveCategory: StateFlow<Boolean> =
+        settings.guideFollowsLiveCategory.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    fun setGuideFollowsLiveCategory(enabled: Boolean) {
+        viewModelScope.launch { settings.setGuideFollowsLiveCategory(enabled) }
+    }
+
+    val liveBuiltIns: StateFlow<tv.own.owntv.core.live.LiveBuiltIns> =
+        settings.liveBuiltIns.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.live.LiveBuiltIns())
+    fun setLiveShowAllRail(enabled: Boolean) {
+        viewModelScope.launch { settings.setLiveShowAllRail(enabled) }
+    }
+
+    fun setLiveShowCatchupRail(enabled: Boolean) {
+        viewModelScope.launch { settings.setLiveShowCatchupRail(enabled) }
     }
 
     fun setRememberCategoryMovies(enabled: Boolean) {
@@ -912,9 +1106,8 @@ class SettingsViewModel(
     }
 
     /**
-     * Edit an existing source's settings. When enabledScope changes (or lastSyncAt is still null),
-     * cancel any in-flight sync and enqueue a scoped resync so completion stamps and newly-On
-     * sections refresh. Cache is never deleted on Off.
+     * Edit an existing source's settings. Blank fields keep what is stored; saving, the Stalker
+     * session drop and the resync decision are core's [SourceEditor].
      */
     fun updateSource(
         id: Long,
@@ -935,35 +1128,36 @@ class SettingsViewModel(
         syncMovies: Boolean = true,
         syncSeries: Boolean = true,
         preferHls: Boolean = false,
+        catchupPreferHls: Boolean = false,
+        httpReferer: String = "",
     ) {
         viewModelScope.launch {
             val existing = sourceDao.getById(id) ?: return@launch
-            // A Stalker edit re-canonicalizes the MAC; a garbled edit keeps the stored one. On
-            // MAC/URL change the cached portal session is stale — drop it so the next call re-handshakes.
+            // A Stalker edit re-canonicalizes the MAC; a garbled edit keeps the stored one.
             val newMac = tv.own.owntv.core.stalker.StalkerClient.canonicalizeMac(mac) ?: existing.mac
-            if (existing.type == tv.own.owntv.core.model.SourceType.STALKER) stalkerAuth.invalidate(id)
-            val scopeChanged =
-                existing.syncLive != syncLive || existing.syncMovies != syncMovies || existing.syncSeries != syncSeries
-            val scopeTurnedOn =
-                (!existing.syncLive && syncLive) || (!existing.syncMovies && syncMovies) || (!existing.syncSeries && syncSeries)
+            // A Stalker login is optional, so a cleared username removes it (and its password).
+            val stalker = existing.type == tv.own.owntv.core.model.SourceType.STALKER
+            val newUser = user.trim().takeIf { it.isNotBlank() } ?: existing.username.takeUnless { stalker }
             val updated = existing.copy(
                 name = name.ifBlank { existing.name },
                 url = urlOrServer.trim().ifBlank { existing.url },
-                username = user.trim().takeIf { it.isNotBlank() } ?: existing.username,
-                password = pass.takeIf { it.isNotBlank() } ?: existing.password,
+                username = newUser,
+                password = if (stalker && newUser == null) null else pass.takeIf { it.isNotBlank() } ?: existing.password,
                 mac = newMac,
                 stalkerSerialNumber = stalkerSerialNumber.trim().takeIf { it.isNotBlank() },
                 stalkerDeviceId = stalkerDeviceId.trim().takeIf { it.isNotBlank() },
                 stalkerDeviceId2 = stalkerDeviceId2.trim().takeIf { it.isNotBlank() },
                 stalkerSignature = stalkerSignature.trim().takeIf { it.isNotBlank() },
                 userAgent = userAgent.trim().takeIf { it.isNotBlank() },
+                httpReferer = httpReferer.trim().takeIf { it.isNotEmpty() },
                 epgUrl = epgUrl.trim().takeIf { it.isNotBlank() },
                 syncLive = syncLive,
                 syncMovies = syncMovies,
                 syncSeries = syncSeries,
                 preferHls = preferHls,
+                catchupPreferHls = catchupPreferHls,
             )
-            sourceRepository.updateSource(updated)
+            sourceEditor.save(existing, updated)
             settings.setPlaylistAutoRefresh(id, autoRefresh)
             // Apply the "Default playlist" toggle: on → this becomes the active playlist; off → if this was
             // the default, clear it back to All. Leaves another playlist's default untouched.
@@ -971,26 +1165,8 @@ class SettingsViewModel(
                 isDefault -> settings.setDefaultSource(id)
                 settings.defaultSourceId.first() == id -> settings.setDefaultSource(-1L)
             }
-            if (scopeChanged) {
-                catalogSyncScheduler.cancelSync(id)
-            }
-            if (scopeTurnedOn || updated.lastSyncAt == null) {
-                val counts = importFinalizer.contentCounts(id)
-                catalogSyncScheduler.enqueueSync(
-                    id,
-                    reason = "scope_edit",
-                    contentTypes = SyncContentTypes.enabledFor(updated),
-                    baseItemCount = counts.channels + counts.movies + counts.series,
-                )
-            }
             // Hidden sections must drop from the Android TV launcher immediately.
             runCatching { refreshActiveTvHome(allowBrowsableRequest = true) }
-        }
-    }
-
-    fun togglePreferHls(sourceId: Long, preferHls: Boolean) {
-        viewModelScope.launch {
-            sourceDao.updatePreferHls(sourceId, preferHls)
         }
     }
 
@@ -1053,12 +1229,14 @@ class SettingsViewModel(
         series: SyncScopeChoice = SyncScopeChoice.Now,
         isDefault: Boolean = false,
         preferHls: Boolean = false,
+        catchupPreferHls: Boolean = false,
+        httpReferer: String = "",
     ) = runImport {
         importer.xtream(
             name = name, server = server, username = user, password = pass,
             userAgent = userAgent, epgUrl = epgUrl, autoRefresh = autoRefresh,
             live = live, movies = movies, series = series,
-            preferHls = preferHls, makeDefault = isDefault,
+            preferHls = preferHls, catchupPreferHls = catchupPreferHls, makeDefault = isDefault, httpReferer = httpReferer,
         )
     }
 
@@ -1094,6 +1272,11 @@ class SettingsViewModel(
      * A single-connection provider cuts the oldest stream when a new one starts, so a picture left
      * running would both be killed by the measurement and corrupt its result.
      */
+    /** Per-playlist "Ignore connection limit": Multiview and recordings stop counting the provider's limit. */
+    fun setIgnoreConnectionLimit(source: SourceEntity, ignore: Boolean) {
+        viewModelScope.launch { sourceDao.updateIgnoreConnectionLimit(source.id, ignore) }
+    }
+
     fun retestSource(source: SourceEntity) {
         measureJob?.cancel()
         measureJob = viewModelScope.launch {
@@ -1136,7 +1319,7 @@ class SettingsViewModel(
         _sourceTest.value = null
     }
 
-    // ---- Stalker portal (plan Phase B) ----
+    // ---- Stalker portal ----
 
     /**
      * Save a Stalker source. Verifies the portal handshake first (same as Test connection) so a
@@ -1159,17 +1342,21 @@ class SettingsViewModel(
         live: SyncScopeChoice = SyncScopeChoice.Now,
         movies: SyncScopeChoice = SyncScopeChoice.Later,
         series: SyncScopeChoice = SyncScopeChoice.Later,
+        httpReferer: String = "",
+        login: String = "",
+        password: String = "",
     ) = runImport {
         importer.stalker(
             name = name, portalUrl = portalUrl, mac = mac,
             serialNumber = serialNumber, deviceId = deviceId, deviceId2 = deviceId2,
             signature = signature, userAgent = userAgent, autoRefresh = autoRefresh,
             live = live, movies = movies, series = series, makeDefault = isDefault,
+            httpReferer = httpReferer, login = login, password = password,
         )
     }
 
-    fun addM3u(name: String, url: String, userAgent: String = "", epgUrl: String = "", autoRefresh: PlaylistRefresh = PlaylistRefresh.OFF, isDefault: Boolean = false) = runImport {
-        importer.m3u(name, url, userAgent, epgUrl, autoRefresh, makeDefault = isDefault)
+    fun addM3u(name: String, url: String, userAgent: String = "", epgUrl: String = "", autoRefresh: PlaylistRefresh = PlaylistRefresh.OFF, isDefault: Boolean = false, httpReferer: String = "", catchupPreferHls: Boolean = false) = runImport {
+        importer.m3u(name, url, userAgent, epgUrl, autoRefresh, makeDefault = isDefault, httpReferer = httpReferer, catchupPreferHls = catchupPreferHls)
     }
 
     /**
@@ -1448,7 +1635,7 @@ class SettingsViewModel(
 
     private class DnsNoAddressesException(val host: String) : java.io.IOException()
 
-    // --- TMDB metadata enrichment (plan §4) — Phase M1 config + manual "look up title" test ---
+    // --- TMDB metadata enrichment: config + manual "look up title" test ---
 
     val metadataMode: StateFlow<tv.own.owntv.core.metadata.MetadataMode> =
         settings.metadataMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.metadata.MetadataMode.PROVIDER_PLUS_TMDB)
@@ -1457,6 +1644,41 @@ class SettingsViewModel(
     val tmdbApiKey: StateFlow<String> =
         settings.tmdbApiKey.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
     fun setTmdbApiKey(key: String) { viewModelScope.launch { settings.setTmdbApiKey(key) } }
+
+    // ---- Skip intro & credits (TheIntroDB) ----
+    val skipChoices: StateFlow<tv.own.owntv.core.skip.SkipChoices> =
+        settings.skipChoices.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), tv.own.owntv.core.skip.SkipChoices())
+    fun setSkipMode(kind: tv.own.owntv.core.skip.SkipKind, mode: tv.own.owntv.core.skip.SkipMode) {
+        viewModelScope.launch { settings.setSkipMode(kind, mode) }
+    }
+    fun setSkipButtonShow(show: tv.own.owntv.core.skip.SkipButtonShow) {
+        viewModelScope.launch { settings.setSkipButtonShow(show) }
+    }
+    val theIntroDbApiKey: StateFlow<String> =
+        settings.theIntroDbApiKey.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
+    /** The allowance the last lookup or check reported, so the row shows it without a call. */
+    val theIntroDbQuota get() = theIntroDb.quota
+    private val _theIntroDbStatus = MutableStateFlow<tv.own.owntv.core.skip.TheIntroDbAccount.Status?>(null)
+    /** The last Check result; null until one ran on this screen. */
+    val theIntroDbStatus: StateFlow<tv.own.owntv.core.skip.TheIntroDbAccount.Status?> = _theIntroDbStatus.asStateFlow()
+    private val _theIntroDbChecking = MutableStateFlow(false)
+    val theIntroDbChecking: StateFlow<Boolean> = _theIntroDbChecking.asStateFlow()
+
+    /** Saves [key] (blank = keyless) and checks it straight away. */
+    fun saveTheIntroDbKey(key: String) {
+        viewModelScope.launch {
+            settings.setTheIntroDbApiKey(key)
+            checkTheIntroDbNow()
+        }
+    }
+
+    fun checkTheIntroDb() { viewModelScope.launch { checkTheIntroDbNow() } }
+
+    private suspend fun checkTheIntroDbNow() {
+        _theIntroDbChecking.value = true
+        _theIntroDbStatus.value = runCatching { theIntroDb.check() }.getOrNull()
+        _theIntroDbChecking.value = false
+    }
 
     val metadataServerUrl: StateFlow<String> =
         settings.metadataServerUrl.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
@@ -1535,7 +1757,7 @@ class SettingsViewModel(
 
     fun resetMetadataTest() { _metadataTest.value = MetadataTestState.Idle }
 
-    /** Manual "look up title" through the configured tier — proves the plumbing end-to-end (M1 deliverable). */
+    /** Manual "look up title" through the configured tier — proves the plumbing end-to-end. */
     fun testMetadataLookup(title: String) {
         if (_metadataTest.value == MetadataTestState.Testing) return
         val q = title.trim()
